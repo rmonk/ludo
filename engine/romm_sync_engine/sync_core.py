@@ -1,10 +1,40 @@
 #!/usr/bin/env python3
 """Core sync logic - GTK-free. Shared by both the desktop app and Decky plugin."""
 
+import sys
+
+class _SafeStdStream:
+    """Protects stdout/stderr against fatal locks during interpreter shutdown with daemon threads."""
+    def __init__(self, target):
+        self._target = target
+
+    def write(self, s):
+        if getattr(sys, 'is_finalizing', lambda: False)():
+            return len(s) if s else 0
+        try:
+            return self._target.write(s)
+        except Exception:
+            return len(s) if s else 0
+
+    def flush(self):
+        if getattr(sys, 'is_finalizing', lambda: False)():
+            return
+        try:
+            self._target.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._target, name)
+
+if not isinstance(sys.stdout, _SafeStdStream):
+    sys.stdout = _SafeStdStream(sys.stdout)
+if not isinstance(sys.stderr, _SafeStdStream):
+    sys.stderr = _SafeStdStream(sys.stderr)
+
 import requests
 import json
 import os
-import sys
 import shutil
 import threading
 import pickle
@@ -117,18 +147,26 @@ class GameDataCache:
         self.platform_mapping = self.load_platform_mapping()
         self.filename_mapping = self.load_filename_mapping()
         self.original_total = 0  # Initialize BEFORE load_games_cache (will be set by load)
+        self.last_sync_datetime = None
         self.cached_games = self.load_games_cache()  # This sets original_total from cache
     
-    def save_games_data(self, games_data, original_total=None):
+    def save_games_data(self, games_data, original_total=None, last_sync_datetime=None):
         """Non-blocking cache save with memory optimization
 
         Args:
             games_data: List of game dictionaries (after grouping)
             original_total: Optional original ungrouped ROM count from server
+            last_sync_datetime: Optional ISO 8601 string timestamp of the sync
         """
         import threading
         import time
-        import gc  # Add this import
+        import gc
+        import datetime
+
+        if not last_sync_datetime:
+            last_sync_datetime = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        self.last_sync_datetime = last_sync_datetime
 
         def save_in_background():
             try:
@@ -157,6 +195,7 @@ class GameDataCache:
                 
                 cache_data = {
                     'timestamp': time.time(),
+                    'last_sync_datetime': last_sync_datetime,
                     'games': processed_games,  # Use cleaned data
                     'count': len(processed_games),
                     'original_total': original_total if original_total is not None else len(processed_games)
@@ -176,7 +215,7 @@ class GameDataCache:
                 self.cached_games = processed_games  # Store cleaned data
                 
                 elapsed = time.time() - start_time
-                print(f"✅ Background: Cached {len(processed_games):,} games in {elapsed:.2f}s")
+                print(f"✅ Background: Cached {len(processed_games):,} games in {elapsed:.2f}s (last_sync: {last_sync_datetime})")
                 
             except Exception as e:
                 print(f"❌ Background cache save failed: {e}")
@@ -188,6 +227,7 @@ class GameDataCache:
     
     def load_games_cache(self):
         """Load cached games data"""
+        import datetime
         try:
             if not self.games_cache_file.exists():
                 return []
@@ -195,12 +235,26 @@ class GameDataCache:
             with open(self.games_cache_file, 'r', encoding='utf-8') as f:
                 cache_data = json.load(f)
             
-            # Check if cache is still valid
-            if time.time() - cache_data.get('timestamp', 0) > self.cache_expiry:
-                print("📅 Games cache expired, will refresh on next connection")
+            games = cache_data.get('games', [])
+
+            # Read last_sync_datetime or derive from timestamp
+            self.last_sync_datetime = cache_data.get('last_sync_datetime')
+            if not self.last_sync_datetime and 'timestamp' in cache_data:
+                try:
+                    self.last_sync_datetime = datetime.datetime.fromtimestamp(
+                        cache_data['timestamp'], datetime.timezone.utc
+                    ).strftime('%Y-%m-%dT%H:%M:%SZ')
+                except Exception:
+                    pass
+
+            if not games:
+                self.last_sync_datetime = None
+                self.original_total = 0
                 return []
 
-            games = cache_data.get('games', [])
+            # Check if cache is expired (for informational logging)
+            if time.time() - cache_data.get('timestamp', 0) > self.cache_expiry:
+                print("📅 Games cache is over 24h old, freshness check on connect will check for server updates")
 
             # Load original ungrouped count from cache (for accurate server comparison)
             self.original_total = cache_data.get('original_total', len(games))
@@ -251,9 +305,11 @@ class GameDataCache:
                 continue
                 
             # Platform mapping: directory name -> RomM platform name
-            platform_name = (romm_data.get('platform_name') or 
+            platform_name = (romm_data.get('platform_display_name') or 
+                            romm_data.get('platform_name') or 
                             romm_data.get('platform_slug') or 
-                            game.get('platform', 'Unknown'))
+                            (game.get('platform') if game.get('platform') and game.get('platform') != 'Unknown' else '') or
+                            'Unknown')
                 
             # Try to guess what directory name this would create
             dir_names = [
@@ -831,7 +887,10 @@ class SettingsManager:
             }
             self.config['System'] = {
                 'autostart': 'false',
-                'debug_mode': 'false'
+                'debug_mode': 'false',
+                'tray_icon_enabled': 'true',
+                'minimize_to_tray': 'false',
+                'close_to_tray': 'true'
             }
             self.config['Collections'] = {
                 'sync_interval': '120',
@@ -1574,10 +1633,12 @@ class RomMClient:
                 timeout=15,
             )
             if resp.status_code in (200, 201):
-                raw = resp.json().get('raw_token')
+                data = resp.json()
+                raw = data.get('raw_token')
+                device_id = data.get('device_id')
                 if raw:
                     print("✅ Pairing code exchanged for Client API Token")
-                    return raw
+                    return {'raw_token': raw, 'device_id': device_id}
                 print("⚠️ Exchange succeeded but no raw_token in response")
                 return None
             print(f"❌ Pairing exchange failed: HTTP {resp.status_code}: {resp.text[:200]}")
@@ -1926,21 +1987,54 @@ class RomMClient:
             return [], 0
 
         try:
-            # For backward compatibility, if no specific limit is requested, fetch ALL games
+            # For backward compatibility, if no specific limit is requested and updated_after is None, fetch ALL games
             if limit == 500 and offset == 0 and updated_after is None:
                 return self._fetch_all_games_chunked(progress_callback)
+            elif updated_after and offset == 0:
+                # Fetch all items updated after timestamp with pagination if needed
+                all_items = []
+                current_offset = 0
+                page_size = max(500, limit)
+                total_updated = 0
+
+                while True:
+                    params = {
+                        'limit': page_size,
+                        'offset': current_offset,
+                        'with_files': 'true',
+                        'fields': 'id,name,fs_name,platform_name,platform_display_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user',
+                        'updated_after': updated_after
+                    }
+                    response = self.session.get(
+                        urljoin(self.base_url, '/api/roms'),
+                        params=params,
+                        timeout=30
+                    )
+                    if response.status_code != 200:
+                        print(f"❌ RomM API error fetching updated_after: HTTP {response.status_code}")
+                        break
+
+                    data = response.json()
+                    items = data.get('items', [])
+                    total_updated = data.get('total', 0)
+                    all_items.extend(items)
+
+                    if len(all_items) >= total_updated or not items:
+                        break
+                    current_offset += page_size
+
+                if progress_callback:
+                    progress_callback('batch', {'items': all_items, 'total': total_updated, 'offset': 0})
+
+                return all_items, total_updated
             else:
-                # Specific pagination request or filtered by updated_after
+                # Specific pagination request
                 params = {
                     'limit': limit,
                     'offset': offset,
-                    # RomM 4.9.0 made file expansion opt-in (with_files defaults to
-                    # False); without this the `files` field comes back empty.
                     'with_files': 'true',
-                    'fields': 'id,name,fs_name,platform_name,platform_slug,files,multi,path_cover_large,path_cover_small'
+                    'fields': 'id,name,fs_name,platform_name,platform_display_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
                 }
-
-                # Add updated_after filter if provided
                 if updated_after:
                     params['updated_after'] = updated_after
 
@@ -1986,7 +2080,7 @@ class RomMClient:
                     'search_term': term,
                     'limit': limit,
                     'with_files': 'true',
-                    'fields': 'id,name,fs_name,fs_extension,platform_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
+                    'fields': 'id,name,fs_name,fs_extension,platform_name,platform_display_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
                 },
                 timeout=30
             )
@@ -2095,7 +2189,7 @@ class RomMClient:
                     'collection_id': collection_id,
                     # RomM 4.9.0: file expansion is opt-in (with_files default False).
                     'with_files': 'true',
-                    'fields': 'id,name,fs_name,fs_extension,platform_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
+                    'fields': 'id,name,fs_name,fs_extension,platform_name,platform_display_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
                 },
                 timeout=30
             )
@@ -2126,7 +2220,7 @@ class RomMClient:
                 params={
                     'virtual_collection_id': virtual_collection_id,
                     'with_files': 'true',
-                    'fields': 'id,name,fs_name,fs_extension,platform_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
+                    'fields': 'id,name,fs_name,fs_extension,platform_name,platform_display_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
                 },
                 timeout=30
             )
@@ -2344,7 +2438,7 @@ class RomMClient:
                         'offset': offset,
                         # RomM 4.9.0: file expansion is opt-in (with_files default False).
                         'with_files': 'true',
-                        'fields': 'id,name,fs_name,fs_extension,platform_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
+                        'fields': 'id,name,fs_name,fs_extension,platform_name,platform_display_name,platform_slug,files,multi,path_cover_large,path_cover_small,sibling_roms,rom_user'
                     },
                     timeout=60
                 )
@@ -2990,6 +3084,17 @@ class RomMClient:
                         actual_bytes += len(chunk)
 
             if download_path.exists() and download_path.stat().st_size > 0:
+                last_modified = response.headers.get('last-modified')
+                if last_modified:
+                    try:
+                        import email.utils
+                        parsed_dt = email.utils.parsedate_to_datetime(last_modified)
+                        if parsed_dt:
+                            mod_ts = parsed_dt.timestamp()
+                            os.utime(download_path, (mod_ts, mod_ts))
+                    except Exception as ts_err:
+                        logging.debug(f"Could not set mtime from Last-Modified header: {ts_err}")
+
                 if device_id and used_device_id:
                     self.confirm_save_downloaded(save_id, save_type, device_id)
                 return True
@@ -4251,7 +4356,7 @@ class RetroArchInterface:
             'Nintendo DS': ['desmume', 'melonds', 'melondsds'],
             'Nintendo - Nintendo DS': ['desmume', 'melonds', 'melondsds'],
             'nds': ['desmume', 'melonds', 'melondsds'], 
-            'Sega Saturn': ['beetle_saturn', 'kronos'],
+            'Sega Saturn': ['beetle_saturn', 'mednafen_saturn', 'kronos', 'yabause', 'yabasanshiro'],
             'Arcade': ['mame', 'fbneo', 'fbalpha'],
             'PlayStation 2': ['pcsx2', 'play'],
             'Nintendo GameCube': ['dolphin'],
@@ -4270,7 +4375,10 @@ class RetroArchInterface:
             'Nintendo - GameCube': ['dolphin'],
             'Sega - Genesis': ['genesis_plus_gx', 'blastem', 'picodrive'],
             'Sega - Mega Drive': ['genesis_plus_gx', 'blastem', 'picodrive'],
-            'Sega - Saturn': ['beetle_saturn', 'kronos'],
+            'Sega - Saturn': ['beetle_saturn', 'mednafen_saturn', 'kronos', 'yabause', 'yabasanshiro'],
+            'Saturn': ['beetle_saturn', 'mednafen_saturn', 'kronos', 'yabause', 'yabasanshiro'],
+            'saturn': ['beetle_saturn', 'mednafen_saturn', 'kronos', 'yabause', 'yabasanshiro'],
+            'ss': ['beetle_saturn', 'mednafen_saturn', 'kronos', 'yabause', 'yabasanshiro'],
             'Sega - Dreamcast': ['flycast', 'redream'],
             'Sega - Mega-CD': ['genesis_plus_gx', 'picodrive'],
             'Sega - CD': ['genesis_plus_gx', 'picodrive'],
@@ -4326,6 +4434,8 @@ class RetroArchInterface:
             'beetle_saturn': 'Beetle Saturn',
             'kronos': 'Kronos',
             'mednafen_saturn': 'Beetle Saturn',
+            'yabause': 'Yabause',
+            'yabasanshiro': 'YabaSanshiro',
             
             # Arcade cores
             'mame': 'MAME',
@@ -5177,20 +5287,33 @@ class RetroArchInterface:
     def get_core_override(self, system_slug):
         if not system_slug:
             return ''
-        return (self.settings.get('CoreOverrides', system_slug, '') or '').strip()
+        key = str(system_slug).strip()
+        val = self.settings.get('CoreOverrides', key, '')
+        if val:
+            return val.strip()
+        # Also check normalized keys
+        norm = key.lower().replace(' ', '_').replace('-', '_')
+        for k in (key.lower(), key.replace(' ', '-'), norm):
+            val = self.settings.get('CoreOverrides', k, '')
+            if val:
+                return val.strip()
+        return ''
 
     def set_core_override(self, system_slug, core_key):
-        """Pin (or clear, when core_key is falsy) the core for a system slug."""
+        """Pin (or clear, when core_key is falsy or 'auto') the core for a system slug or platform name."""
         if not system_slug:
             return
         section = 'CoreOverrides'
-        if core_key:
-            self.settings.set(section, system_slug, str(core_key))
+        key = str(system_slug).strip()
+        if core_key and str(core_key).lower() != 'auto':
+            self.settings.set(section, key, str(core_key))
         else:
             # Clear → revert to auto-resolution.
             cfg = self.settings.config
-            if section in cfg and system_slug in cfg[section]:
-                cfg.remove_option(section, system_slug)
+            if section in cfg:
+                keys_to_remove = [k for k in cfg[section] if k.lower() == key.lower() or k.lower() == key.lower().replace(' ', '_')]
+                for k in keys_to_remove:
+                    cfg.remove_option(section, k)
                 self.settings.save_settings()
 
     def describe_core_resolution(self, platform_name, system_slug=None):
@@ -5198,7 +5321,7 @@ class RetroArchInterface:
         {resolved_core, source, override, retrodeck_default, retrodeck_choices}.
         source ∈ {'override','retrodeck','guess','none'}."""
         available_cores = self.get_available_cores()
-        override = self.get_core_override(system_slug)
+        override = self.get_core_override(system_slug) or self.get_core_override(platform_name)
         rd_choices = self._retrodeck_core_map().get(system_slug, []) if system_slug else []
         rd_default = self._retrodeck_core_for_slug(system_slug, available_cores) if system_slug else None
         if override and override in available_cores:
@@ -5222,11 +5345,13 @@ class RetroArchInterface:
 
         print(f"🎮 Looking for core for platform: '{platform_name}'")
 
-        # 1) Explicit user override wins over everything.
-        override = self.get_core_override(system_slug)
-        if override and override in available_cores:
-            print(f"✅ Using user core override for '{system_slug}': {override}")
-            return override, available_cores[override]
+        # 1) Explicit user override wins over everything (check system_slug, then platform_name).
+        for key in (system_slug, platform_name):
+            if key:
+                override = self.get_core_override(key)
+                if override and override in available_cores:
+                    print(f"✅ Using user core override for '{key}': {override}")
+                    return override, available_cores[override]
 
         # 2) Prefer the core RetroDECK/ES-DE itself would use for this system (its
         # configured default, or the user's per-system override) over our guesses.
@@ -5283,6 +5408,8 @@ class RetroArchInterface:
             'mega drive': ['genesis_plus_gx', 'blastem', 'picodrive'],
             'nintendo ds': ['desmume', 'melonds', 'melondsds'],
             'nds': ['desmume', 'melonds', 'melondsds'],
+            'saturn': ['beetle_saturn', 'mednafen_saturn', 'kronos', 'yabause', 'yabasanshiro'],
+            'sega saturn': ['beetle_saturn', 'mednafen_saturn', 'kronos', 'yabause', 'yabasanshiro'],
         }
 
         # Try keyword matching
